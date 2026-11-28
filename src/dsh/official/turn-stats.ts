@@ -1,11 +1,14 @@
 // ⚠️ CORE-COUPLED（核心耦合；目录名 official，本仓库注释里称“核心”）——只映射 dsh 核心 rc1 规则，勿混入插件自有逻辑；核心变化只改本目录。
 // 核心 per-turn 用量/计时。
 // 口径：
-//  - 用量 = deriveTurnTokenUsage：按回合内各 attempt(assistant/message usage)聚合，
+//  - 用量 = deriveTurnTokenUsage：按回合内**各次 attempt 结算**聚合（assistant/message 与
+//          assistant/attempt 各计一次；用量取事件自带的 data.usage，缺时取内嵌 data.stream
+//          末条 usage 块，两者都没有则该回合整组不下发），
 //          cacheRead/cacheWrite/reasoning 仅当每个 attempt 都上报才给；routes 每个都有才给；
 //  - TTFT  = 该回合最靠前 step 的 step/start→首 token；
 //  - TPS   = Σoutput ÷ Σ(首 token→完成 decode)，只计两者都有的 step；
 //  - runMs = turn.end.time − turn.start.time。
+import { expandAssistantStream } from './assistant-stream';
 
 export interface TurnTokenUsage {
     uncachedInputTokens: number;
@@ -134,21 +137,42 @@ function aggregateAttempts(attempts: Attempt[]): TurnTokenUsage | undefined {
     return out;
 }
 
+/** 一次结算事件内嵌流里**最后一条** `usage` 块的用量（上游取值顺序：data.usage 优先，其次流内末条）。 */
+function streamUsage(stream: unknown): Record<string, unknown> | undefined {
+    let last: Record<string, unknown> | undefined;
+    for (const timed of expandAssistantStream(stream)) {
+        const chunk = timed.chunk;
+        if (chunk['type'] !== 'usage') {continue;}
+        const usage = chunk['usage'];
+        if (usage !== null && typeof usage === 'object') {last = usage as Record<string, unknown>;}
+    }
+    return last;
+}
+
 /** 每回合 token 用量（核心 deriveTurnTokenUsage 口径）。 */
 export function deriveTurnTokenUsage(events: readonly TurnLikeEvent[]): Map<number, TurnTokenUsage> {
     const attemptsByTurn = new Map<number, Attempt[]>();
     const invalidTurns = new Set<number>();
     for (const e of events) {
         const d = e.data ?? {};
-        if (e.type !== 'assistant/message' || typeof d.turn !== 'number') {continue;}
-        // 用量**只认事件自带的 `data.usage`**（上游 `settleMessage` 组装节点时即取这一个字段）：
-        // 缺就是没有 —— 不从那一条流里另找来源，否则会在上游隐藏的回合里算出用量与速度。
-        const usage = d.usage;
-        const source = d.message?.source;
-        const route =
-            source && typeof source.provider === 'string' && source.provider.length > 0 && typeof source.model === 'string' && source.model.length > 0
-                ? { provider: source.provider, model: source.model }
-                : undefined;
+        if (typeof d.turn !== 'number') {continue;}
+        // 一次计费请求恰好以 `assistant/message` 或 `assistant/attempt` 之一收口，逐个结算计一次
+        //（不会双计）。失败/取消的 attempt 同样可能已计费（拒答在抛错前先上报 usage），必须算进来，
+        // 否则每个拒答轮都会「计费但漏记」。用量来源与上游同序：事件自带 `data.usage` 优先，其次内嵌流末条。
+        let usage: unknown;
+        let route: { provider: string; model: string } | undefined;
+        if (e.type === 'assistant/message') {
+            usage = d.usage ?? streamUsage(d.stream);
+            const source = d.message?.source;
+            route =
+                source && typeof source.provider === 'string' && source.provider.length > 0 && typeof source.model === 'string' && source.model.length > 0
+                    ? { provider: source.provider, model: source.model }
+                    : undefined;
+        } else if (e.type === 'assistant/attempt') {
+            usage = streamUsage(d.stream);
+        } else {
+            continue;
+        }
         const attempt =
             usage && typeof usage === 'object' ? normalizeAttempt(usage as Record<string, unknown>, route) : undefined;
         if (attempt === undefined) {

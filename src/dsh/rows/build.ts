@@ -1124,12 +1124,13 @@ export function buildRowsIncremental(
     /**
      * 组装用量 / 用时（**计算**一律交给 official/turn-stats，这里只按页面要的形状组一份）。
      *
+     * 用量与用时**各自独立、都不带"必须有定稿回答"的门**（上游同口径）：
+     * 用量按回合内各次 attempt 结算聚合，失败/取消但已计费的 attempt 同样计入；
+     * 用时只取 turn 起止时刻，被停止/收在工具调用上的回合照样有总用时。
+     *
      * @param seq - 本回合的统计序列（`turnEvents`）。
-     * @param withUsage - 要不要给**用量**（上游 `closing`：没有定稿回答就不给）。
-     *   **用时不受它影响**：`runMs` 只取 turn 起止时刻，被停止/收在工具调用上的回合照样有总用时
-     *   （2026-10-02 修：此前两者被同一个门吞掉，287 条历史行里 43 条因此既没用量也没用时）。
      */
-    const buildStats = (seq: readonly TurnLikeEvent[], withUsage = true): Record<string, unknown> | undefined => {
+    const buildStats = (seq: readonly TurnLikeEvent[]): Record<string, unknown> | undefined => {
         const usage = deriveTurnTokenUsage(seq);
         const facts = deriveTurnFacts(seq);
         // 本轮是哪个 turn：用时那边的 runMs 只要有 turn 起止时刻就有，
@@ -1139,7 +1140,7 @@ export function buildRowsIncremental(
             return undefined;
         }
         const out: Record<string, unknown> = {};
-        const u = withUsage ? usage.get(turnKey) : undefined;
+        const u = usage.get(turnKey);
         if (u !== undefined) {
             out.inputTokens = u.uncachedInputTokens;
             out.outputTokens = u.outputTokens;
@@ -2030,16 +2031,15 @@ export function buildRowsIncremental(
             processInput.turnEndSeq = typeof event.seq === 'number' ? event.seq : undefined;
             const processFacts = deriveTurnProcess(processInput);
             const answerStep = processFacts?.answerStep ?? undefined;
-            // 统计（用量 + 用时）：**用时与用量各自独立**（上游同口径）——
+            // 统计（用量 + 用时）：**两者都按上游口径、互不牵连**——
+            //   · **用量**按回合内各次 attempt 结算聚合（assistant/message 与 assistant/attempt）：
+            //     失败/取消但已计费的 attempt 也计入，**不再要求"必须有定稿回答"**（旧 `closing` 门会让
+            //     拒答这类"有计费 attempt、无定稿回答"的回合漏账）；
             //   · **用时**只看本回合的 `turn/start`/`turn/end` 时刻，**与有没有定稿回答无关**：
-            //     被停止 / 收在工具调用上的回合照样有总用时（真机实测：287 条历史行里 43 条缺用时，
-            //     根因就是这里被下面的 `closingRow` 门一起吞掉了，见 `14` §10）；
-            //   · **用量**要求「任一已定稿步里、最后一条带非空文本的回答」（上游 `closing`）：
-            //     没有它就没有用量。两者缺一即各自不显示，不互相牵连。
+            //     被停止 / 收在工具调用上的回合照样有总用时。
             // ⚠️ **与折叠判据不是同一条**：折叠要求「最后一步 + 有回答内容 + 不含工具调用」；
             // 这里**两者都不要求**（末步含工具调用、或回答不在末步，都照样给统计）。
-            const closingRow = [...turnMessages].reverse().find((m) => m.hasReply);
-            const stats = buildStats(turnEvents, closingRow !== undefined);
+            const stats = buildStats(turnEvents);
             // 非回答步的文本进过程链：上游每步一个文本节点，而插件一回合只开一条行 ——
             // 不把它们放进链，中间步的正文就会被后来那条**整条覆盖**、整段消失（真机现象）。
             // 位置规则集中在 `appendStepText`（该步有工具时插在首个工具之前）。

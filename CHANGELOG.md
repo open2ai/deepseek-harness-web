@@ -2,6 +2,14 @@
 
 All notable changes to the "deepseek-harness-web" extension will be documented in this file.
 
+## [0.1.23] — 2026-11-28
+
+### 变更
+
+- **适配 dsh 0.2.2-rc.5**
+- 修复内容拒答等失败轮出现「半截回答 + 已停止」假回答行的问题。
+- 修复失败轮（如内容拒答）token 用量漏记的问题。
+
 ## [0.1.23-rc.1] — 2026-11-11
 
 ### 破坏性变更

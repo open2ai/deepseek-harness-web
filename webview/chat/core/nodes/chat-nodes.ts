@@ -1213,6 +1213,18 @@ export function buildChatNodes(events: readonly SessionEvent[], inboxState?: Inb
                 const existing = states.get(key)
                 if (existing !== undefined) states.set(key, resetForRetry(existing))
             }
+        } else if (event.type === 'assistant/attempt') {
+            // 上游在 attempt 结算时撤回该次尝试已流出的草稿，且 attempt 不是回答节点的 match：
+            // 失败/取消的尝试不该留下回答行，只有终局失败行（每轮失败只有一个终局节点）。
+            // 拒答（0.2.2-rc.5 起有专用错误码）正是「先流出半截正文、再 attempt 结算」；不撤回会把
+            // 草稿渲染成一条「正文 + 已停止」的假回答 —— 实时帧与历史快照两条链都会。
+            // 与重试重置同口径：清块、保留首 token 时刻；已由 assistant/message 整条定稿的步不动
+            //（同一步不会先定稿再收 attempt，这里只是防御脏日志）。
+            if (turn !== undefined && step !== undefined) {
+                const key = `${turn}:${step}`
+                const existing = states.get(key)
+                if (existing !== undefined && existing.final === undefined) states.set(key, resetForRetry(existing))
+            }
         }
         if (turn !== undefined) processStates.set(turn, updateProcessState(psOf(turn), event))
     }
